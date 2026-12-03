@@ -104,7 +104,7 @@ public:
 protected:
     void mousePressEvent(QMouseEvent* e) override {
         if (e->button() == Qt::LeftButton) {
-            m_dragStart = e->globalPos();
+            m_dragStart = e->globalPosition().toPoint();
             m_startGeo  = m_dock->geometry();
         }
     }
@@ -112,7 +112,7 @@ protected:
     void mouseMoveEvent(QMouseEvent* e) override {
         if (!(e->buttons() & Qt::LeftButton)) return;
 
-        QPoint delta = e->globalPos() - m_dragStart;
+        QPoint delta = e->globalPosition().toPoint() - m_dragStart;
         QRect  geo   = m_startGeo;
 
         if (m_edges & Left)   geo.setLeft  (geo.left()   + delta.x());
@@ -214,7 +214,7 @@ protected:
     void mousePressEvent(QMouseEvent* e) override {
         if (e->button() == Qt::LeftButton && !m_collapseBtn->geometry().contains(e->pos())) {
             m_dragging = true;
-            m_dragOffset = e->globalPos() - m_dock->frameGeometry().topLeft();
+            m_dragOffset = e->globalPosition().toPoint() - m_dock->frameGeometry().topLeft();
             e->accept();
             return;
         }
@@ -223,7 +223,7 @@ protected:
 
     void mouseMoveEvent(QMouseEvent* e) override {
         if (m_dragging && (e->buttons() & Qt::LeftButton) && m_dock->isFloating()) {
-            m_dock->move(e->globalPos() - m_dragOffset);
+            m_dock->move(e->globalPosition().toPoint() - m_dragOffset);
             markUserArranged(m_dock);
             e->accept();
             return;
