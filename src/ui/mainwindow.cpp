@@ -386,6 +386,19 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     // Startzustand: Bleistift ist aktiv (hat keine Einstellungen).
     buildToolOptions(m_tools->active());
 
+    // Farbwechsel während der Texteingabe: Text sofort umfärben; nach dem
+    // Klick auf einen Farbslot geht die Tastatur zurück an die Leinwand.
+    auto isTyping = [this]() {
+        auto* t = dynamic_cast<TextTool*>(m_tools->active());
+        return t && t->isEditing();
+    };
+    connect(m_colors, &ColorState::activeColorChanged, this, [this, isTyping]() {
+        if (isTyping()) m_canvas->update();
+    });
+    connect(m_colors, &ColorState::activeSlotChanged, this, [this, isTyping]() {
+        if (isTyping()) { m_canvas->activateWindow(); m_canvas->setFocus(); }
+    }, Qt::QueuedConnection);
+
     // Shortcuts zentral registrieren (im Dialog aenderbar).
     auto regSC = [this](const QString& name, const QKeySequence& key) -> QShortcut* {
         auto* sc = new QShortcut(key, this);
@@ -396,13 +409,13 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     // Undo/Redo immer auf die AKTIVE Session wirken lassen (Lambda),
     // da m_history beim Session-Wechsel umschwenkt.
     auto* undoSC = regSC("Rückgängig", QKeySequence("Ctrl+Z"));
-    connect(undoSC, &QShortcut::activated, this, [this]() { m_history->undo(); });
+    connect(undoSC, &QShortcut::activated, this, [this]() { m_tools->finishActive(); m_history->undo(); });
 
     auto* redoSC = regSC("Wiederholen", QKeySequence("Ctrl+Shift+Z"));
-    connect(redoSC, &QShortcut::activated, this, [this]() { m_history->redo(); });
+    connect(redoSC, &QShortcut::activated, this, [this]() { m_tools->finishActive(); m_history->redo(); });
 
     auto* redoSC2 = regSC("Wiederholen (alt)", QKeySequence("Ctrl+Y"));
-    connect(redoSC2, &QShortcut::activated, this, [this]() { m_history->redo(); });
+    connect(redoSC2, &QShortcut::activated, this, [this]() { m_tools->finishActive(); m_history->redo(); });
 
     for (int i = 0; i < 8; ++i) {
         auto* sc = regSC("Farb-Slot " + QString::number(i + 1),
@@ -1122,6 +1135,7 @@ void MainWindow::toggleFullscreen() {
 void MainWindow::deleteSelectionPixels() {
     if (!m_doc || !m_doc->activeLayer() || !m_doc->hasSelection()) return;
     Layer* lay = m_doc->activeLayer();
+    if (lay->locked) return;   // Ebene gesperrt
     QRect r = m_doc->selectionBounds().intersected(
                   QRect(0, 0, m_doc->width(), m_doc->height()));
     if (r.isEmpty()) return;
@@ -1190,6 +1204,7 @@ void MainWindow::copySelection() {
 //  - externes Bild (aus anderem Programm)    → zentriert auf der Leinwand
 void MainWindow::pasteClipboard() {
     if (!m_doc) return;
+    if (m_doc->activeLayerLocked()) return;   // Ebene gesperrt
 
     // Bereits schwebender Buffer wird VOR dem neuen Einfügen auf die Ebene
     // gestempelt (mit Verlauf). Ohne diesen Schritt würde der neue Buffer
@@ -1230,37 +1245,21 @@ void MainWindow::pasteClipboard() {
     // Schwebenden Buffer setzen (liegt über der Ebene, Ebene bleibt unangetastet).
     m_doc->setPasteBuffer(img, pos);
 
-    // Auswahl auf die tatsächliche Form des eingefügten Bildes setzen
-    // (nur wo das Bild sichtbare Pixel hat). So stimmt die Auswahl auch bei
-    // mehreren getrennten Bereichen exakt mit dem Buffer überein.
-    {
-        QImage selMask(m_doc->width(), m_doc->height(), QImage::Format_Alpha8);
-        selMask.fill(0);
-        QRect bufRect = QRect(pos, img.size())
-            .intersected(QRect(0, 0, m_doc->width(), m_doc->height()));
-        if (!bufRect.isEmpty()) {
-            uchar* bits = selMask.bits();
-            const int mbpl = selMask.bytesPerLine();
-            for (int y = bufRect.top(); y <= bufRect.bottom(); ++y) {
-                for (int x = bufRect.left(); x <= bufRect.right(); ++x) {
-                    const QRgb px = img.pixel(x - pos.x(), y - pos.y());
-                    if (qAlpha(px) > 0)
-                        bits[y * mbpl + x] = 255;
-                }
-            }
-        }
-        m_doc->setSelection(selMask);
-    }
+    // Auswahl auf die tatsächliche Form des eingefügten Bildes setzen.
+    m_doc->selectPasteBuffer();
 
     // Verschieber im Paste-Modus aktivieren (zeigt optisch "Pixel" als aktiv).
     if (auto* mv = m_tools->mover()) mv->setMoveMode(MoverTool::Paste);
     m_toolsDock->selectTool(5);   // Verschieber ist Index 5
+    m_canvas->setFocus();         // Enter/Esc gehen an den Verschieber
 }
 
 // Strg+D: Dupliziert die aktuelle Auswahl, indem erst kopiert und
 // unmittelbar danach eingefügt wird. Das Ergebnis liegt als schwebender
 // Buffer über der Ebene und kann direkt verschoben werden.
 void MainWindow::duplicateSelection() {
+    // Ebene gesperrt: auch nicht kopieren, die Zwischenablage bleibt wie sie ist.
+    if (!m_doc || m_doc->activeLayerLocked()) return;
     copySelection();
     pasteClipboard();
 }
@@ -1268,6 +1267,9 @@ void MainWindow::duplicateSelection() {
 // Übernimmt den schwebenden Paste-Buffer auf die aktive Ebene (mit Verlauf).
 void MainWindow::commitPaste() {
     if (!m_doc || !m_doc->hasPasteBuffer() || !m_doc->activeLayer()) return;
+    // Gesperrte Ebene nimmt nichts an. Der Buffer bleibt schweben und geht
+    // nicht verloren (er gehört zum Document, auch beim Dateiwechsel).
+    if (m_doc->activeLayerLocked()) return;
     Layer* lay = m_doc->activeLayer();
     QRect full(0, 0, m_doc->width(), m_doc->height());
     QImage before = lay->image.copy(full);
@@ -1788,6 +1790,12 @@ void MainWindow::buildToolOptions(ITool* tool) {
     }
     // Bleistift und andere Tools ohne Einstellungen: nur der Name wird angezeigt.
 
+    // Die Einstellungen nehmen der Leinwand nicht die Tastatur weg. Sonst
+    // landeten Buchstaben nach dem Ziehen eines Reglers (z. B. Schriftgröße)
+    // nicht mehr im Text, sondern lösten Werkzeug-Shortcuts aus.
+    for (QWidget* w : m_toolOptionsHost->findChildren<QWidget*>())
+        w->setFocusPolicy(Qt::NoFocus);
+
     m_toolOptionsLayout->addStretch();
 }
 
@@ -1903,6 +1911,7 @@ void MainWindow::saveProjectAs() {
 
 // Schreibt das komplette Projekt: Document-Zustand + Undo/Redo-Verlauf.
 bool MainWindow::saveProjectTo(const QString& path) {
+    m_tools->finishActive();   // getippten Text mitspeichern
     QFile f(path);
     if (!f.open(QIODevice::WriteOnly)) return false;
     QDataStream out(&f);
@@ -2027,6 +2036,7 @@ void MainWindow::savePng() {
         if (path.isEmpty()) return;
         if (!path.endsWith(".png", Qt::CaseInsensitive)) path += ".png";
     }
+    m_tools->finishActive();   // getippten Text mitspeichern
     QImage out = m_doc->composite();
     if (!out.save(path, "PNG")) {
         QMessageBox::warning(this, "Als PNG speichern",
@@ -2040,6 +2050,9 @@ void MainWindow::savePng() {
 // schwenken auf das neue Document/History um.
 void MainWindow::switchToSession(int index) {
     if (index < 0 || index >= m_sessions.size()) return;
+
+    // Getippten Text / laufenden Strich noch in der ALTEN Datei abschließen.
+    m_tools->finishActive();
 
     // Schwebenden Paste-Buffer der aktuellen Session übernehmen, bevor
     // wir sie verlassen (sonst geht er verloren).
@@ -2069,6 +2082,9 @@ void MainWindow::switchToSession(int index) {
 // Session, wird sie durch eine neue leere Datei ersetzt (wie in Paint.NET).
 void MainWindow::closeSession(int index) {
     if (index < 0 || index >= m_sessions.size()) return;
+
+    // Solange das Document noch existiert: laufende Aktion abschließen.
+    m_tools->finishActive();
 
     auto& s = m_sessions[index];
     QObject::disconnect(s.changedConn);

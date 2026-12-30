@@ -244,7 +244,7 @@ void Document::movePasteBuffer(int dx, int dy) {
 void Document::stampPasteBuffer() {
     if (!m_hasPaste || m_pasteBuffer.isNull()) return;
     Layer* lay = activeLayer();
-    if (lay) {
+    if (lay && !lay->locked) {
         QPainter p(&lay->image);
         p.drawImage(m_pasteOffset, m_pasteBuffer);
     }
@@ -256,6 +256,23 @@ void Document::clearPasteBuffer() {
     m_pasteBuffer = QImage();
     m_pasteOffset = QPoint();
     emit changed();
+}
+
+// Setzt die Auswahl auf die tatsächliche Form des Buffers (nur wo er sichtbare
+// Pixel hat), damit sie auch bei getrennten Bereichen exakt passt.
+void Document::selectPasteBuffer() {
+    if (!m_hasPaste) return;
+    QImage mask(m_width, m_height, QImage::Format_Alpha8);
+    mask.fill(0);
+    const QRect r = pasteBounds() & QRect(0, 0, m_width, m_height);
+    for (int y = r.top(); y <= r.bottom(); ++y) {
+        const QRgb* src = reinterpret_cast<const QRgb*>(
+            m_pasteBuffer.constScanLine(y - m_pasteOffset.y()));
+        uchar* dst = mask.scanLine(y);
+        for (int x = r.left(); x <= r.right(); ++x)
+            if (qAlpha(src[x - m_pasteOffset.x()]) > 0) dst[x] = 255;
+    }
+    setSelection(mask);
 }
 
 // ---- Auswahl ----

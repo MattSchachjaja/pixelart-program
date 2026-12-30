@@ -26,6 +26,10 @@ public:
     const Layer* layer(int i) const { return (i >= 0 && i < m_layers.size()) ? m_layers[i] : nullptr; }
     Layer* activeLayer() { return layer(m_activeLayer); }
     int    activeLayerIndex() const { return m_activeLayer; }
+    bool   activeLayerLocked() const {
+        const Layer* l = layer(m_activeLayer);
+        return l && l->locked;
+    }
 
     void setActiveLayer(int i);
     int  addLayer(const QString& name);
@@ -67,6 +71,7 @@ public:
     void    movePasteBuffer(int dx, int dy);
     void    stampPasteBuffer();                       // auf aktive Ebene stempeln (ohne Verlauf)
     void    clearPasteBuffer();
+    void    selectPasteBuffer();                      // Auswahl = sichtbare Pixel des Buffers
 
 signals:
     void changed();

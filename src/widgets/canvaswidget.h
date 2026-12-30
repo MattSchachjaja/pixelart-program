@@ -100,6 +100,7 @@ private:
     QPointF m_pan{0, 0};
     float   m_zoom = 1.0f;
     bool    m_panning = false;
+    Qt::MouseButton m_toolButton = Qt::NoButton;   // Taste, mit der gerade gezeichnet wird
     QPoint  m_lastPos;
     QImage  m_selectionOverlay;        // blaue Einfärbung der Auswahl (Dokument-Auflösung)
     bool    m_selectionOverlayDirty = true;

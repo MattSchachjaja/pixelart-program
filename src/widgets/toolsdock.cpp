@@ -72,7 +72,7 @@ ToolsDock::ToolsDock(ToolManager* tm, QWidget* parent)
         { "Füllen",             "\xF0\x9F\x8E\xA8", m_tm->fill(), true },
         { "Verschieber",        "\xE2\x86\x94", m_tm->mover(), true },
         { "Pipette",            "\xE2\x8F\x87", m_tm->pipette(), true },
-        { "Text",               "\xE2\x9C\x8E", m_tm->text(), true },
+        { "Text",               "T", m_tm->text(), true },
         { "Formen",             "\xE2\x97\xAF", m_tm->form(), true }
     };
     const int toolCount = sizeof(entries) / sizeof(entries[0]);

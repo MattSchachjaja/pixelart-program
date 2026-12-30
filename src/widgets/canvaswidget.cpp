@@ -449,6 +449,12 @@ void CanvasWidget::mousePressEvent(QMouseEvent* e) {
         return;
     }
     if ((e->button() == Qt::LeftButton || e->button() == Qt::RightButton) && m_tools->active()) {
+        // Zweite Maustaste während eines Strichs ignorieren – sie würde ihn neu
+        // beginnen, und der erste Teil ließe sich nicht mehr rückgängig machen.
+        if (m_toolButton != Qt::NoButton && m_toolButton != e->button()
+            && (e->buttons() & m_toolButton))
+            return;
+        m_toolButton = e->button();
         QPointF docPos = screenToDoc(e->position());
         m_tools->active()->mousePress(docPos, e->button(), e->modifiers());
         updateCursor(); // Cursor nach Klick aktualisieren
@@ -499,9 +505,11 @@ void CanvasWidget::mouseReleaseEvent(QMouseEvent* e) {
     }
     if (e->button() == Qt::MiddleButton) {
         m_panning = false;
-        setCursor(Qt::ArrowCursor);
+        updateCursor();
         return;
     }
+    if (e->button() != m_toolButton) return;   // nicht die zeichnende Taste
+    m_toolButton = Qt::NoButton;
     if (m_tools->active()) {
         QPointF docPos = screenToDoc(e->position());
         m_tools->active()->mouseRelease(docPos, e->button());
@@ -562,6 +570,10 @@ void CanvasWidget::snapPanToPixels() {
 void CanvasWidget::enterEvent(QEnterEvent* event) {
     Q_UNUSED(event);
     updateCursor();
+    // Nach einem Abstecher in ein Werkzeugfenster (Farbe, Palette, ...) kann
+    // direkt weitergetippt werden.
+    auto* t = dynamic_cast<TextTool*>(m_tools->active());
+    if (t && t->isEditing()) { activateWindow(); setFocus(); }
 }
 
 // Während einer Text-Eingabe sind ALLE Shortcuts aus: Qt fragt vor jedem
@@ -613,6 +625,7 @@ void CanvasWidget::keyPressEvent(QKeyEvent* e) {
     // An aktives Werkzeug weiterreichen (z. B. Text-Eingabe).
     if (m_tools && m_tools->active())
         m_tools->active()->keyPress(e);
+    if (isTextEditing) return;   // Taste gehört zum Text
     QOpenGLWidget::keyPressEvent(e);
 }
 

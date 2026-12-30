@@ -27,38 +27,69 @@
 // Hilfsfunktionen
 // =========================================================================
 
-// Skaliert eine Alpha8-Maske mit SmoothTransformation. Qt kann Alpha8
-// nicht direkt smooth-skalieren, daher der Umweg ueber ARGB32.
-static QImage scaleAlphaMaskSmooth(const QImage& src, const QSize& dstSize) {
-    if (dstSize.isEmpty()) return QImage();
-    if (src.isNull() || src.size().isEmpty()) {
-        QImage empty(dstSize, QImage::Format_Alpha8);
-        empty.fill(0);
-        return empty;
+// Skaliert ein Bild pixelgenau (Nearest Neighbour). Pixel und Auswahlmaske
+// werden mit derselben Abbildung skaliert und passen daher immer exakt
+// zusammen – ohne weichgezeichnete, halbtransparente Raender.
+template <typename Px>
+static QImage scaleNearestT(const QImage& src, const QSize& size) {
+    QImage dst(size, src.format());
+    for (int y = 0; y < size.height(); ++y) {
+        const int sy = int((2LL * y + 1) * src.height() / (2LL * size.height()));
+        const Px* s = reinterpret_cast<const Px*>(src.constScanLine(sy));
+        Px* d = reinterpret_cast<Px*>(dst.scanLine(y));
+        for (int x = 0; x < size.width(); ++x)
+            d[x] = s[(2LL * x + 1) * src.width() / (2LL * size.width())];
     }
-    if (src.size() == dstSize) return src.copy();
-    QImage argb(src.size(), QImage::Format_ARGB32_Premultiplied);
-    argb.fill(Qt::transparent);
-    const uchar* sBits = src.constBits();
-    const int sBpl = src.bytesPerLine();
-    QRgb* dBits = reinterpret_cast<QRgb*>(argb.bits());
-    const int dBpl = argb.bytesPerLine() / 4;
-    for (int y = 0; y < src.height(); ++y)
-        for (int x = 0; x < src.width(); ++x) {
-            const uchar a = sBits[y * sBpl + x];
-            dBits[y * dBpl + x] = qRgba(a, a, a, a);  // alpha in alle Kanaele
-        }
-    QImage scaled = argb.scaled(dstSize, Qt::IgnoreAspectRatio,
-                                Qt::SmoothTransformation);
-    QImage result(dstSize, QImage::Format_Alpha8);
-    const QRgb* scBits = reinterpret_cast<const QRgb*>(scaled.constBits());
-    const int scBpl = scaled.bytesPerLine() / 4;
-    uchar* rBits = result.bits();
-    const int rBpl = result.bytesPerLine();
-    for (int y = 0; y < dstSize.height(); ++y)
-        for (int x = 0; x < dstSize.width(); ++x)
-            rBits[y * rBpl + x] = qAlpha(scBits[y * scBpl + x]);
-    return result;
+    return dst;
+}
+
+static QImage scaleNearest(const QImage& src, const QSize& size) {
+    if (src.isNull() || size.isEmpty()) return QImage();
+    return src.depth() == 8 ? scaleNearestT<uchar>(src, size)
+                            : scaleNearestT<QRgb>(src, size);
+}
+
+// Pixel, in dem eine Dokumentposition liegt.
+static inline QPoint pixelAt(const QPointF& docPos) {
+    return QPoint(int(std::floor(docPos.x())), int(std::floor(docPos.y())));
+}
+
+// Rechteck, das BEIDE Eckpixel enthaelt – egal in welche Richtung gezogen wird.
+static inline QRect pixelRect(const QPoint& a, const QPoint& b) {
+    return QRect(QPoint(qMin(a.x(), b.x()), qMin(a.y(), b.y())),
+                 QPoint(qMax(a.x(), b.x()), qMax(a.y(), b.y())));
+}
+
+// Bresenham-Linie: ruft fn(x, y) fuer jeden Pixel inkl. Start und Ende auf.
+template <typename Fn>
+static void bresenham(QPoint a, const QPoint& b, Fn fn) {
+    const int dx =  std::abs(b.x() - a.x());
+    const int dy = -std::abs(b.y() - a.y());
+    const int sx = a.x() < b.x() ? 1 : -1;
+    const int sy = a.y() < b.y() ? 1 : -1;
+    int err = dx + dy;
+    for (;;) {
+        fn(a.x(), a.y());
+        if (a == b) break;
+        const int e2 = 2 * err;
+        if (e2 >= dy) { err += dy; a.rx() += sx; }
+        if (e2 <= dx) { err += dx; a.ry() += sy; }
+    }
+}
+
+// Pixelgenaue Ellipse bzw. Dreieck der Groesse w x h: erster Pixel der
+// Zeile y. Beide Formen sind symmetrisch, der letzte Pixel ist w - 1 - left.
+// Die Form fuellt das Rechteck immer bis an alle vier Kanten aus.
+static int ellipseLeft(int w, int h, int y) {
+    if (y == h / 2 || y == (h - 1) / 2) return 0;
+    const double t = ((y + 0.5) - h / 2.0) / (h / 2.0);
+    const double half = qMax(0.5, w / 2.0 * std::sqrt(qMax(0.0, 1.0 - t * t)));
+    return qMax(0, int(std::ceil(w / 2.0 - half - 0.5)));
+}
+static int triangleLeft(int w, int h, int y) {
+    if (h <= 1) return 0;
+    const double half = 0.5 + (w / 2.0 - 0.5) * y / (h - 1);
+    return qMax(0, int(std::ceil(w / 2.0 - half - 0.5)));
 }
 
 // Legt eine (premultiplied) Farbe über einen vorhandenen Pixel (SourceOver).
@@ -79,6 +110,7 @@ static QImage polygonToMask(const QPolygonF& poly, int w, int h) {
     mask.fill(0);
     if (poly.size() < 3) return mask;
     QPainterPath path;
+    path.setFillRule(Qt::WindingFill);   // Schleifen im Lasso reissen kein Loch
     path.addPolygon(poly);
     QPainter painter(&mask);
     painter.setRenderHint(QPainter::Antialiasing, false);
@@ -178,44 +210,42 @@ static QVector<QPoint> mirroredPixels(const Document* doc, int x, int y) {
     return out;
 }
 
-void PencilTool::plot(int x, int y) {
-    plotOne(x, y);
+bool PencilTool::plot(int x, int y) {
+    const bool fresh = plotOne(x, y);
     for (const QPoint& p : mirroredPixels(m_doc, x, y)) plotOne(p.x(), p.y());
+    return fresh;
 }
 
-void PencilTool::plotOne(int x, int y) {
+// Rueckgabe: true, wenn der Pixel in diesem Strich neu dazugekommen ist.
+bool PencilTool::plotOne(int x, int y) {
     const int w = m_doc->width(), h = m_doc->height();
-    if (x < 0 || x >= w || y < 0 || y >= h) return;
+    if (x < 0 || x >= w || y < 0 || y >= h) return false;
     if (m_hasSel) {
         const uchar* sb = m_selMask.constBits();
-        if (sb[y * m_selMask.bytesPerLine() + x] == 0) return;
+        if (sb[y * m_selMask.bytesPerLine() + x] == 0) return false;
     }
-    if (m_pixelPerfect) {
-        if (m_visited.testBit(y * w + x)) return;
-        m_visited.setBit(y * w + x);
+    if (m_visited.testBit(y * w + x)) return false;
+    m_visited.setBit(y * w + x);
+
+    // Immer vom Pixel-Zustand VOR dem Strich ausgehen: halbtransparente
+    // Farben überzeichnen (statt zu ersetzen), und ein Pixel, der im
+    // selben Strich mehrfach getroffen wird, wird nicht immer dunkler
+    // bzw. beim Löschen nicht immer durchsichtiger.
+    const QRgb under = reinterpret_cast<const QRgb*>(m_beforeFull.constBits())
+        [y * (m_beforeFull.bytesPerLine() / 4) + x];
+    QRgb result;
+    if (m_erasing) {
+        // Premultiplied: alle Kanäle skalieren. Volle Stärke -> transparent.
+        const float keep = 1.0f - m_eraseStrength;
+        result = qRgba(qRound(qRed(under)  * keep), qRound(qGreen(under) * keep),
+                       qRound(qBlue(under) * keep), qRound(qAlpha(under) * keep));
+    } else {
+        result = blendOver(m_penColor, under);
     }
     QImage& img = m_lay->image;
-    QRgb* bits = reinterpret_cast<QRgb*>(img.bits());
-    const int idx = y * (img.bytesPerLine() / 4) + x;
-    if (m_erasing && m_eraseStrength < 1.0f) {
-        // Partielles Löschen: vorhandenen Pixel alpha-mäßig reduzieren.
-        // Format ist ARGB32_Premultiplied → alle Kanäle mit (1-e) skalieren.
-        const QRgb cur = bits[idx];
-        const float keep = 1.0f - m_eraseStrength;
-        const int newA = qRound(qAlpha(cur) * keep);
-        const int newR = qRound(qRed(cur)   * keep);
-        const int newG = qRound(qGreen(cur) * keep);
-        const int newB = qRound(qBlue(cur)  * keep);
-        bits[idx] = qRgba(newR, newG, newB, newA);
-    } else {
-        // Über den Pixel-Zustand VOR dem Strich legen: halbtransparente
-        // Farben überzeichnen (statt zu ersetzen), und ein Pixel, der im
-        // selben Strich mehrfach getroffen wird, wird nicht immer dunkler.
-        const QRgb under = reinterpret_cast<const QRgb*>(m_beforeFull.constBits())
-            [y * (m_beforeFull.bytesPerLine() / 4) + x];
-        bits[idx] = blendOver(m_penColor, under);
-    }
+    reinterpret_cast<QRgb*>(img.bits())[y * (img.bytesPerLine() / 4) + x] = result;
     growDirty(QRect(x, y, 1, 1));
+    return true;
 }
 
 // Holt einen Pixel aus dem Vor-Strich-Zustand zurück (zum Entfernen einer Ecke).
@@ -232,23 +262,28 @@ void PencilTool::restoreOne(int x, int y) {
     const QRgb* sbits = reinterpret_cast<const QRgb*>(m_beforeFull.constBits());
     dbits[y * (img.bytesPerLine() / 4) + x] =
         sbits[y * (m_beforeFull.bytesPerLine() / 4) + x];
-    if (m_pixelPerfect) m_visited.clearBit(y * w + x);
+    m_visited.clearBit(y * w + x);
 }
 
-// Bresenham-Linie, pixelweise über plot().
-void PencilTool::line(int x0, int y0, int x1, int y1) {
-    int dx =  std::abs(x1 - x0);
-    int dy = -std::abs(y1 - y0);
-    const int sx = x0 < x1 ? 1 : -1;
-    const int sy = y0 < y1 ? 1 : -1;
-    int err = dx + dy;
-    for (;;) {
-        plot(x0, y0);
-        if (x0 == x1 && y0 == y1) break;
-        const int e2 = 2 * err;
-        if (e2 >= dy) { err += dy; x0 += sx; }
-        if (e2 <= dx) { err += dx; y0 += sy; }
+// Ein Schritt des Strichs auf den Nachbarpixel (x, y).
+// Pixel-Perfekt: prev . last . new bilden eine L-Ecke, wenn prev und new
+// diagonal benachbart sind und last der gemeinsame Knick ist. Dann wird last
+// entfernt -> saubere Diagonale. Geprüft wird JEDER Pixel des Weges, also
+// auch bei schnellen Bewegungen mit großen Sprüngen zwischen den Events.
+void PencilTool::step(int x, int y) {
+    const QPoint n(x, y);
+    if (n == m_lastPx) return;
+    if (m_pixelPerfect && m_prevPx != m_lastPx
+        && qAbs(m_prevPx.x() - x) == 1 && qAbs(m_prevPx.y() - y) == 1
+        && (m_lastPx == QPoint(m_prevPx.x(), y) || m_lastPx == QPoint(x, m_prevPx.y()))) {
+        // Nur entfernen, wenn der Knick erst mit diesem Schritt entstand –
+        // sonst risse eine Kreuzung ein Loch in den schon gezogenen Strich.
+        if (m_lastFresh) restore(m_lastPx.x(), m_lastPx.y());
+        m_lastPx = m_prevPx;
     }
+    m_lastFresh = plot(x, y);
+    m_prevPx = m_lastPx;
+    m_lastPx = n;
 }
 
 bool PencilTool::mousePress(const QPointF& docPos, Qt::MouseButton button, Qt::KeyboardModifiers) {
@@ -257,10 +292,7 @@ bool PencilTool::mousePress(const QPointF& docPos, Qt::MouseButton button, Qt::K
     if (!m_lay) return false;
     if (m_lay->locked) return false;  // Ebene gesperrt: nicht zeichnen
 
-    const int px = int(std::floor(docPos.x()));
-    const int py = int(std::floor(docPos.y()));
-    if (px < 0 || px >= m_doc->width() || py < 0 || py >= m_doc->height())
-        return false;
+    const QPoint px = pixelAt(docPos);   // darf auch neben der Leinwand liegen
 
     m_drawing = true;
     m_erasing = (button == Qt::RightButton);
@@ -268,10 +300,7 @@ bool PencilTool::mousePress(const QPointF& docPos, Qt::MouseButton button, Qt::K
     m_beforeFull = m_lay->image.copy();
     m_hasSel = m_doc->hasSelection();
     m_selMask = m_hasSel ? m_doc->selectionMask() : QImage();
-    if (m_pixelPerfect) {
-        m_visited.resize(m_doc->width() * m_doc->height());
-        m_visited.fill(false);
-    }
+    m_visited = QBitArray(m_doc->width() * m_doc->height());
 
     // premultiplied Stiftfarbe (Radieren = transparent).
     QColor c = m_colors->activeColor();
@@ -283,8 +312,8 @@ bool PencilTool::mousePress(const QPointF& docPos, Qt::MouseButton button, Qt::K
                            : qRgba(c.red() * a / 255, c.green() * a / 255,
                                    c.blue() * a / 255, a);
 
-    m_lastPx = m_prevPx = QPoint(px, py);
-    plot(px, py);
+    m_lastPx = m_prevPx = px;
+    m_lastFresh = plot(px.x(), px.y());
 
     emit m_doc->changed();
     return true;
@@ -292,30 +321,11 @@ bool PencilTool::mousePress(const QPointF& docPos, Qt::MouseButton button, Qt::K
 
 void PencilTool::mouseMove(const QPointF& docPos, Qt::KeyboardModifiers) {
     if (!m_drawing) return;
-
-    const int nx = qBound(0, int(std::floor(docPos.x())), m_doc->width() - 1);
-    const int ny = qBound(0, int(std::floor(docPos.y())), m_doc->height() - 1);
-    if (nx == m_lastPx.x() && ny == m_lastPx.y()) return;
-
-    // Pixel-Perfekt: L-Form erkennen.
-    //  prev . last . new  bilden eine Ecke, wenn prev und new diagonal
-    //  benachbart sind und last der gemeinsame orthogonale Knick ist.
-    //  Dann last entfernen und direkt prev -> new brücken (saubere Diagonale).
-    const bool corner = m_pixelPerfect
-        && m_prevPx != m_lastPx
-        && qAbs(m_prevPx.x() - nx) == 1 && qAbs(m_prevPx.y() - ny) == 1
-        && qAbs(m_lastPx.x()  - nx) <= 1 && qAbs(m_lastPx.y()  - ny) <= 1;
-
-    if (corner) {
-        restore(m_lastPx.x(), m_lastPx.y());
-        plot(nx, ny);
-        m_lastPx = QPoint(nx, ny);   // prevPx bleibt (Brücke prev -> new)
-    } else {
-        line(m_lastPx.x(), m_lastPx.y(), nx, ny);
-        m_prevPx = m_lastPx;
-        m_lastPx = QPoint(nx, ny);
-    }
-
+    // Nicht auf den Rand begrenzen: außerhalb der Leinwand wird einfach
+    // nichts gesetzt (sonst zöge der Stift eine Linie am Rand entlang).
+    const QPoint n = pixelAt(docPos);
+    if (n == m_lastPx) return;
+    bresenham(m_lastPx, n, [this](int x, int y) { step(x, y); });
     emit m_doc->changed();
 }
 
@@ -406,7 +416,15 @@ void BrushTool::paintDot(const QPointF& p, bool erase) {
 //   dabA        = Stempel-Deckkraft an dieser Stelle (Gamma-Kurve)
 //   maskPixel   = max(bisheriger Wert, dabA)    <- keine Stapelung!
 //   sichtbar    = Originalpixel + Pinselfarbe @ maskPixel
-void BrushTool::stampDab(const QPointF& p, bool erase) {
+void BrushTool::stampDab(const QPointF& pos, bool erase) {
+    // Harte Pinsel rasten im Pixelraster ein: ungerade Größe -> Pixelmitte,
+    // gerade Größe -> Pixelecke. So ist jeder Stempel exakt m_size Pixel groß
+    // und sitzt genau unter der Maus (Größe 1 trifft immer genau 1 Pixel).
+    QPointF p = pos;
+    if (isHard()) {
+        if (m_size % 2) p = QPointF(pixelAt(pos)) + QPointF(0.5, 0.5);
+        else            p = QPointF(std::round(pos.x()), std::round(pos.y()));
+    }
     stampDabOne(p, erase);
     auto& m = MirrorSettings::instance();
     if (!m.any()) return;
@@ -414,8 +432,8 @@ void BrushTool::stampDab(const QPointF& p, bool erase) {
     const double ay2 = m.axisY(m_doc->height()) * 2.0;
     QVector<QPointF> done{p};
     for (const auto& v : m.variants()) {
-        const QPointF q(v.first ? ax2 - 1.0 - p.x() : p.x(),
-                        v.second ? ay2 - 1.0 - p.y() : p.y());
+        const QPointF q(v.first ? ax2 - p.x() : p.x(),
+                        v.second ? ay2 - p.y() : p.y());
         if (!done.contains(q)) { done.append(q); stampDabOne(q, erase); }
     }
 }
@@ -445,7 +463,7 @@ void BrushTool::stampDabOne(const QPointF& p, bool erase) {
 
     // Weichheit 0   = komplett hart (Sprungfunktion, alle Pixel voll)
     // Weichheit > 0 = Gammakurve, Gamma steigt mit der Weichheit (tieferer Übergang)
-    const bool  hard  = (m_softness <= 0);
+    const bool  hard  = isHard();
     const qreal gamma = hard ? 0.0 : (0.5 + (m_softness / 100.0) * 3.0);
     const qreal invR  = (radius > 0.0) ? 1.0 / radius : 0.0;
     const qreal r2    = radius * radius;
@@ -466,7 +484,7 @@ void BrushTool::stampDabOne(const QPointF& p, bool erase) {
     const int   selBpl   = hasSel ? selMask.bytesPerLine() : 0;
 
     for (int y = y0; y <= y1; ++y) {
-        const qreal dy = qreal(y) - cy;
+        const qreal dy = (y + 0.5) - cy;    // Abstand zur Pixelmitte
         QRgb*       layerRow  = reinterpret_cast<QRgb*>(layerImg.bits() + y * layerBpl);
         const QRgb* beforeRow = reinterpret_cast<const QRgb*>(m_beforeFull.constBits() + y * beforeBpl);
         uchar*      maskRow   = m_strokeMask.bits() + y * maskBpl;
@@ -476,7 +494,7 @@ void BrushTool::stampDabOne(const QPointF& p, bool erase) {
             // Nur in ausgewählten Pixeln zeichnen.
             if (selRow && selRow[x] == 0) continue;
 
-            const qreal dx = qreal(x) - cx;
+            const qreal dx = (x + 0.5) - cx;
 
             // Stempel-Alpha an diesem Pixel bestimmen.
             int dabA;
@@ -550,7 +568,7 @@ void BrushTool::paintLine(const QPointF& a, const QPointF& b, bool erase) {
 
     const qreal radius = m_size / 2.0;
     qreal spacing;
-    if (m_softness <= 0) {
+    if (isHard()) {
         spacing = qMax(1.0, radius * 0.4);                 // hart: 0,2 × Größe
     } else {
         const qreal gamma = 0.5 + (m_softness / 100.0) * 3.0;
@@ -633,15 +651,9 @@ void RectSelectTool::mouseRelease(const QPointF& docPos, Qt::MouseButton button)
     m_end = snapped;
 
     // Rechteck / Ellipse: pixelgenaue Maske im normalize+geschnittenen Rechteck.
-    const int x1 = int(m_start.x()), y1 = int(m_start.y());
-    const int x2 = int(m_end.x()),   y2 = int(m_end.y());
-    // ACHTUNG: NICHT QRect(p1, p2).normalized() verwenden! Bei einem nach
-    // links/oben aufgezogenen Rechteck liefert Qt dort x2+1..x1-1, d.h. die
-    // Auswahl wäre auf jeder Seite um 1 Pixel zu klein. Daher min/max
-    // explizit: Start- UND Endpixel gehören immer zur Auswahl.
-    QRect r = QRect(QPoint(qMin(x1, x2), qMin(y1, y2)),
-                    QPoint(qMax(x1, x2), qMax(y1, y2)))
-                  .intersected(QRect(0, 0, m_doc->width(), m_doc->height()));
+    // Start- UND Endpixel gehören immer zur Auswahl, in jeder Ziehrichtung.
+    const QRect drawn = pixelRect(m_start.toPoint(), m_end.toPoint());
+    const QRect r = drawn.intersected(QRect(0, 0, m_doc->width(), m_doc->height()));
 
     if (r.isEmpty()) {
         if (!m_addMode && !m_subMode) m_doc->clearSelection();
@@ -654,20 +666,15 @@ void RectSelectTool::mouseRelease(const QPointF& docPos, Qt::MouseButton button)
     uchar* bits = mask.bits();
 
     if (m_mode == Ellipse) {
-        // Pixelgenaue Ellipse: Pixel-Mittelpunkt innerhalb der Ellipse?
-        const double cx  = r.x() + r.width()  / 2.0;
-        const double cy  = r.y() + r.height() / 2.0;
-        const double rx  = qMax(0.5, r.width()  / 2.0);
-        const double ry  = qMax(0.5, r.height() / 2.0);
-        const double rx2 = rx * rx;
-        const double ry2 = ry * ry;
-        for (int y = r.top(); y <= r.bottom(); ++y)
-            for (int x = r.left(); x <= r.right(); ++x) {
-                const double dx = (x + 0.5) - cx;
-                const double dy = (y + 0.5) - cy;
-                if ((dx * dx) / rx2 + (dy * dy) / ry2 <= 1.0)
-                    bits[y * bpl + x] = 255;
-            }
+        // Pixelgenaue Ellipse im VOLLEN aufgezogenen Rechteck (auch wenn es
+        // über die Leinwand hinausragt), erst danach auf r beschnitten.
+        for (int y = r.top(); y <= r.bottom(); ++y) {
+            const int left = ellipseLeft(drawn.width(), drawn.height(), y - drawn.top());
+            const int x0 = qMax(r.left(),  drawn.left()  + left);
+            const int x1 = qMin(r.right(), drawn.right() - left);
+            for (int x = x0; x <= x1; ++x)
+                bits[y * bpl + x] = 255;
+        }
     } else {
         // Rechteck
         for (int y = r.top(); y <= r.bottom(); ++y)
@@ -687,12 +694,27 @@ void RectSelectTool::finishLasso() {
         emit m_doc->changed();
         return;
     }
+    // Fläche zwischen den Pixel-MITTEN füllen und die umfahrenen Pixel selbst
+    // dazunehmen – so gehört jeder Pixel unter der gezogenen Linie auf allen
+    // Seiten zur Auswahl (vorher fehlten rechts und unten je 1 Pixel).
     QPolygonF poly = m_points;
     if (poly.first() != poly.last()) poly.push_back(poly.first());
-    QImage mask = polygonToMask(poly, m_doc->width(), m_doc->height());
+    const int w = m_doc->width(), h = m_doc->height();
+    QImage mask = polygonToMask(poly.translated(0.5, 0.5), w, h);
+    for (int i = 1; i < poly.size(); ++i)
+        bresenham(poly[i - 1].toPoint(), poly[i].toPoint(), [&](int x, int y) {
+            if (x >= 0 && x < w && y >= 0 && y < h) mask.scanLine(y)[x] = 255;
+        });
     if (m_subMode)      m_doc->subtractFromSelection(mask);
     else if (m_addMode) m_doc->addToSelection(mask);
     else                m_doc->setSelection(mask);
+}
+
+void RectSelectTool::finish() {
+    if (!m_dragging) return;
+    m_dragging = false;
+    m_points.clear();
+    emit m_doc->changed();
 }
 
 void RectSelectTool::paintOverlay(QPainter& painter) const {
@@ -722,9 +744,10 @@ void RectSelectTool::paintOverlay(QPainter& painter) const {
     if (m_mode == Lasso) {
         if (m_points.size() < 2) return;
         painter.setPen(whitePen);
-        painter.drawPolyline(m_points);
+        const QPolygonF line = m_points.translated(0.5, 0.5);   // Pixelmitten
+        painter.drawPolyline(line);
         painter.setPen(blackPen);
-        painter.drawPolyline(m_points);
+        painter.drawPolyline(line);
     } else {
         // Die Maske umfasst Pixel (x1,y1)..(x2,y2) INKLUSIVE – das sind
         // (x2-x1+1)x(y2-y1+1) Pixel. Der visuelle Rahmen muss daher bis
@@ -793,6 +816,9 @@ bool FillTool::mousePress(const QPointF& docPos, Qt::MouseButton button, Qt::Key
     QPoint p(int(std::floor(docPos.x())), int(std::floor(docPos.y())));
     if (p.x() < 0 || p.x() >= m_doc->width() || p.y() < 0 || p.y() >= m_doc->height())
         return false;
+
+    // Klick neben die Auswahl: nichts tun (vorher wurde IN der Auswahl gefüllt).
+    if (m_doc->hasSelection() && !m_doc->selectionRegion().contains(p)) return false;
 
     const bool erase = (button == Qt::RightButton);   // Rechtsklick = löschen
     QImage src = m_crossLayer ? m_doc->composite() : lay->image;
@@ -864,6 +890,8 @@ bool MoverTool::mousePress(const QPointF& docPos, Qt::MouseButton button, Qt::Ke
     // (übernommen), damit der eingefügte Inhalt erhalten bleibt. Ohne Buffer
     // wird ausschließlich die Auswahlmaske gelöscht – die Ebene unangetastet.
     if (button == Qt::RightButton) {
+        // Gesperrte Ebene nimmt nichts an: der Buffer schwebt weiter.
+        if (m_doc->hasPasteBuffer() && m_doc->activeLayerLocked()) return true;
         if (m_doc->hasPasteBuffer() && m_doc->activeLayer()) {
             Layer* lay = m_doc->activeLayer();
             QRect full(0, 0, m_doc->width(), m_doc->height());
@@ -880,6 +908,14 @@ bool MoverTool::mousePress(const QPointF& docPos, Qt::MouseButton button, Qt::Ke
         return true;
     }
     if (button != Qt::LeftButton) return false;
+    // Paste-Modus ohne Buffer (z. B. Datei wurde geschlossen): zurück zu Pixel,
+    // sonst ließe sich nichts mehr verschieben.
+    if (m_mode == Paste && !m_doc->hasPasteBuffer()) m_mode = Pixels;
+    // Umgekehrt: solange etwas schwebt, wird immer der Buffer bewegt (er kann
+    // bei gesperrter Ebene auch einen Moduswechsel überdauern).
+    if (m_doc->hasPasteBuffer()) m_mode = Paste;
+    m_dragKind = DragKind::None;
+    m_delta = QPoint();
     // Zuerst pruefen, ob ein Eck-Knoten getroffen wurde -> Resize statt Move.
     if (m_doc->hasSelection() || m_doc->hasPasteBuffer()) {
         DragKind hk = hitTestHandle(docPos);
@@ -888,24 +924,21 @@ bool MoverTool::mousePress(const QPointF& docPos, Qt::MouseButton button, Qt::Ke
             return true;
         }
     }
+    m_pressPos = docPos;
     // Paste-Modus: schwebenden Buffer verschieben.
     if (m_mode == Paste) {
-        if (!m_doc->hasPasteBuffer()) return false;
+        m_pasteStart = m_doc->pasteOffset();
         m_dragging = true;
-        m_lastPos = docPos;
         return true;
     }
     if (!m_doc->hasSelection()) return false;
-    m_dragging = true;
-    m_lastPos = docPos;
-    m_pressPos = docPos;
+    m_origMask = m_doc->selectionMask().copy();
     if (m_mode == Pixels) {
         Layer* lay = m_doc->activeLayer();
         if (!lay) return false;
         if (lay->locked) return false;  // Ebene gesperrt: Pixel nicht verschieben
-        // Originalzustand der Ebene + Auswahlmaske sichern.
+        // Originalzustand der Ebene sichern.
         m_beforeImage = lay->image.copy();
-        m_origMask = m_doc->selectionMask().copy();
         // Ausgewählte Pixel einmalig erfassen (nur die Auswahl, Rest transparent).
         const int w = m_doc->width();
         const int h = m_doc->height();
@@ -918,6 +951,8 @@ bool MoverTool::mousePress(const QPointF& docPos, Qt::MouseButton button, Qt::Ke
                 if (mb[y * mbpl + x] != 0)
                     m_capturedPixels.setPixel(x, y, m_beforeImage.pixel(x, y));
     }
+    // Erst hier: bei gesperrter Ebene darf kein Ziehvorgang beginnen.
+    m_dragging = true;
     return true;
 }
 
@@ -932,31 +967,26 @@ void MoverTool::mouseMove(const QPointF& docPos, Qt::KeyboardModifiers) {
         updateResize(docPos);
         return;
     }
+    // Gesamt-Delta in ganzen Pixeln seit dem Anklicken: der angefasste Pixel
+    // bleibt exakt unter der Maus. (Früher wurden gerundete Einzelschritte
+    // addiert – dabei rutschte die Auswahl der Maus davon.)
+    const QPoint total = pixelAt(docPos) - pixelAt(m_pressPos);
+    if (total == m_delta) return;
+    m_delta = total;
     if (m_mode == Paste) {
-        QPoint delta = (docPos - m_lastPos).toPoint();
-        if (delta.isNull()) return;
-        m_doc->movePasteBuffer(delta.x(), delta.y());
-        m_doc->moveSelection(delta.x(), delta.y());   // Auswahl folgt dem Buffer
-        m_lastPos = docPos;
-        emit m_doc->changed();
+        const QPoint d = m_pasteStart + total - m_doc->pasteOffset();
+        m_doc->movePasteBuffer(d.x(), d.y());
+        m_doc->selectPasteBuffer();   // Auswahl folgt dem Buffer
         return;
     }
     if (m_mode == Selection) {
-        QPoint delta = (docPos - m_lastPos).toPoint();
-        if (delta.isNull()) return;
-        m_doc->moveSelection(delta.x(), delta.y());
-        m_lastPos = docPos;
+        m_doc->setSelection(shiftedMask(total));
         return;
     }
-    // Pixel-Modus: schwebende Verschiebung ohne Verzerrung.
-    // Gesamt-Delta vom Press berechnen, Ebene auf Original zurücksetzen,
-    // Quellbereich löschen, erfasste Pixel frisch an die Zielposition stempeln.
+    // Pixel-Modus: Ebene auf Original zurücksetzen, Quellbereich löschen,
+    // erfasste Pixel frisch an die Zielposition stempeln.
     Layer* lay = m_doc->activeLayer();
     if (!lay) return;
-    const QPoint total = (docPos - m_pressPos).toPoint();
-    const int w = m_doc->width();
-    const int h = m_doc->height();
-
     // 1) Ebene auf den Originalzustand zurücksetzen.
     {
         QPainter p(&lay->image);
@@ -975,18 +1005,21 @@ void MoverTool::mouseMove(const QPointF& docPos, Qt::KeyboardModifiers) {
         p.drawImage(total.x(), total.y(), m_capturedPixels);
     }
     // 4) Auswahlmaske = Originalmaske um Gesamt-Delta verschoben.
-    {
-        QImage newMask(w, h, QImage::Format_Alpha8);
-        newMask.fill(0);
-        QPainter mp(&newMask);
-        mp.setCompositionMode(QPainter::CompositionMode_Source);
-        mp.drawImage(total.x(), total.y(), m_origMask);
-        mp.end();
-        m_doc->setSelection(newMask);
-    }
-    m_lastPos = docPos;
-    emit m_doc->changed();
+    m_doc->setSelection(shiftedMask(total));
 }
+
+// Auswahlmaske vom Beginn des Ziehens, um d verschoben.
+QImage MoverTool::shiftedMask(const QPoint& d) const {
+    QImage mask(m_origMask.size(), QImage::Format_Alpha8);
+    mask.fill(0);
+    QPainter p(&mask);
+    p.setCompositionMode(QPainter::CompositionMode_Source);
+    p.drawImage(d, m_origMask);
+    p.end();
+    return mask;
+}
+
+void MoverTool::finish() { mouseRelease(QPointF(), Qt::LeftButton); }
 
 void MoverTool::mouseRelease(const QPointF&, Qt::MouseButton button) {
     if (button != Qt::LeftButton) return;
@@ -999,7 +1032,8 @@ void MoverTool::mouseRelease(const QPointF&, Qt::MouseButton button) {
         return;
     }
     m_dragging = false;
-    if (m_mode == Pixels && m_doc->activeLayer()) {
+    // Nur geklickt oder zurück an den Start gezogen: kein Verlaufsschritt.
+    if (m_mode == Pixels && !m_delta.isNull() && m_doc->activeLayer()) {
         QRect full(0, 0, m_doc->width(), m_doc->height());
         QImage after = m_doc->activeLayer()->image.copy(full);
         m_history->push(new StrokeCommand(m_doc, m_doc->activeLayerIndex(),
@@ -1011,8 +1045,15 @@ void MoverTool::mouseRelease(const QPointF&, Qt::MouseButton button) {
 }
 
 void MoverTool::keyPress(QKeyEvent* e) {
+    if (m_doc->hasPasteBuffer()) m_mode = Paste;
     if (m_mode != Paste) return;
     if (e->key() == Qt::Key_Return || e->key() == Qt::Key_Enter) {
+        // Gesperrte Ebene nimmt nichts an: der Buffer schwebt weiter, bis eine
+        // freie Ebene gewählt, die Sperre gelöst oder Esc gedrückt wird.
+        if (m_doc->hasPasteBuffer() && m_doc->activeLayerLocked()) {
+            e->accept();
+            return;
+        }
         // Übernehmen: auf Ebene stempeln + Verlauf.
         Layer* lay = m_doc->activeLayer();
         if (lay && m_doc->hasPasteBuffer()) {
@@ -1078,8 +1119,10 @@ QRectF MoverTool::selectionBoundsF() const {
 MoverTool::DragKind MoverTool::hitTestHandle(const QPointF& docPos) const {
     const QRectF b = selectionBoundsF();
     if (b.isNull() || b.width() <= 0 || b.height() <= 0) return DragKind::None;
-    const qreal hs = 6.0 / qMax(0.001, m_viewZoom);   // etwas größere Hit-Zone
-    const qreal tol = hs;
+    qreal tol = 6.0 / qMax(0.001, m_viewZoom);   // etwas größere Hit-Zone
+    // Kleine Auswahl: die Mitte muss zum Verschieben frei bleiben, sonst
+    // liegen die Hit-Zonen der vier Ecken über der ganzen Auswahl.
+    if (b.contains(docPos)) tol = qMin(tol, qMin(b.width(), b.height()) / 4.0);
     auto near = [&](const QPointF& c) {
         return qAbs(docPos.x() - c.x()) <= tol && qAbs(docPos.y() - c.y()) <= tol;
     };
@@ -1096,9 +1139,9 @@ void MoverTool::beginResize(const QPointF& docPos, DragKind kind) {
     // Im Paste-Modus wird nur der Paste-Buffer skaliert.
     m_dragKind = kind;
     m_dragging = true;
-    m_lastPos  = docPos;
-    m_pressPos = docPos;
     m_resizeOrigBounds = selectionBoundsF();
+    m_resizeRect = m_resizeOrigBounds.toRect();
+    m_resizeOrigPaste = m_doc->pasteBuffer();
 
     // Gegenüberliegende Ecke als Anker (bleibt während Resize fix).
     const QRectF& b = m_resizeOrigBounds;
@@ -1134,7 +1177,8 @@ void MoverTool::beginResize(const QPointF& docPos, DragKind kind) {
 }
 
 void MoverTool::endResize() {
-    if (m_mode == Pixels && m_doc->activeLayer()) {
+    if (m_mode == Pixels && m_doc->activeLayer()
+        && m_resizeRect != m_resizeOrigBounds.toRect()) {
         QRect full(0, 0, m_doc->width(), m_doc->height());
         QImage after = m_doc->activeLayer()->image.copy(full);
         m_history->push(new StrokeCommand(m_doc, m_doc->activeLayerIndex(),
@@ -1146,94 +1190,55 @@ void MoverTool::endResize() {
 }
 
 void MoverTool::updateResize(const QPointF& docPos) {
-    // Neue Bounds aus Anker + aktueller Mausposition berechnen.
-    // Anker = gegenueberliegende Ecke, bleibt fix.
-    QPointF cur = docPos;
-    cur.setX(qBound<qreal>(0.0, cur.x(), qreal(m_doc->width())));
-    cur.setY(qBound<qreal>(0.0, cur.y(), qreal(m_doc->height())));
-    QRectF newB(m_resizeAnchor, cur);
-    newB = newB.normalized();
-    if (newB.width()  < 1) newB.setWidth(1);
-    if (newB.height() < 1) newB.setHeight(1);
+    // Neue Bounds aus Anker (gegenüberliegende Ecke) und Mausposition, immer
+    // auf ganzen Pixelkanten und mindestens 1 Pixel groß.
+    const QPoint anchor = m_resizeAnchor.toPoint();
+    QPoint cur(qBound(0, qRound(docPos.x()), m_doc->width()),
+               qBound(0, qRound(docPos.y()), m_doc->height()));
+    const bool right  = m_dragKind == DragKind::ResizeTR || m_dragKind == DragKind::ResizeBR;
+    const bool bottom = m_dragKind == DragKind::ResizeBL || m_dragKind == DragKind::ResizeBR;
+    if (cur.x() == anchor.x()) cur.rx() += right  ? 1 : -1;
+    if (cur.y() == anchor.y()) cur.ry() += bottom ? 1 : -1;
+    const QRect newRect(qMin(anchor.x(), cur.x()), qMin(anchor.y(), cur.y()),
+                        qAbs(cur.x() - anchor.x()), qAbs(cur.y() - anchor.y()));
+    if (newRect == m_resizeRect) return;
+    m_resizeRect = newRect;
+
+    // Paste-Buffer: immer vom ORIGINAL aus skalieren. (Früher vom bereits
+    // skalierten Bild – dadurch wuchs es bei jeder Mausbewegung weiter.)
+    if (m_mode == Paste) {
+        if (m_resizeOrigPaste.isNull()) return;
+        m_doc->setPasteBuffer(scaleNearest(m_resizeOrigPaste, newRect.size()),
+                              newRect.topLeft());
+        m_doc->selectPasteBuffer();
+        return;
+    }
 
     const QRect origRect = m_resizeOrigBounds.toRect();
-
     if (m_mode == Pixels) {
         Layer* lay = m_doc->activeLayer();
         if (!lay) return;
-        const int w = m_doc->width(), h = m_doc->height();
-
+        QPainter p(&lay->image);
         // 1) Ebene auf Originalzustand zuruecksetzen.
-        {
-            QPainter p(&lay->image);
-            p.setCompositionMode(QPainter::CompositionMode_Source);
-            p.drawImage(0, 0, m_resizeBeforeImage);
-        }
+        p.setCompositionMode(QPainter::CompositionMode_Source);
+        p.drawImage(0, 0, m_resizeBeforeImage);
         // 2) Original-Auswahlbereich loeschen.
-        {
-            QPainter p(&lay->image);
-            p.setCompositionMode(QPainter::CompositionMode_DestinationOut);
-            p.drawImage(0, 0, m_resizeOrigMask);
-        }
+        p.setCompositionMode(QPainter::CompositionMode_DestinationOut);
+        p.drawImage(0, 0, m_resizeOrigMask);
         // 3) Erfasste Pixel auf neue Groesse skalieren + stempeln.
-        {
-            QImage cropped = m_resizeOrigPixels.copy(origRect);
-            if (!cropped.isNull() && !newB.size().toSize().isEmpty()) {
-                QImage scaled = cropped.scaled(newB.size().toSize(),
-                                               Qt::IgnoreAspectRatio,
-                                               Qt::SmoothTransformation);
-                QPainter p(&lay->image);
-                p.drawImage(QPointF(newB.left(), newB.top()), scaled);
-            }
-        }
-        // 4) Auswahlmaske ebenfalls skalieren und uebernehmen.
-        {
-            QImage croppedMask = m_resizeOrigMask.copy(origRect);
-            QImage scaledMask = scaleAlphaMaskSmooth(croppedMask,
-                                                     newB.size().toSize());
-            QImage fullMask(w, h, QImage::Format_Alpha8);
-            fullMask.fill(0);
-            QPainter pm(&fullMask);
-            pm.setCompositionMode(QPainter::CompositionMode_Source);
-            pm.drawImage(QPointF(newB.left(), newB.top()), scaledMask);
-            pm.end();
-            m_doc->setSelection(fullMask);
-        }
-    } else if (m_mode == Selection) {
-        // Nur die Maske wird skaliert.
-        QImage croppedMask = m_resizeOrigMask.copy(origRect);
-        QImage scaledMask = scaleAlphaMaskSmooth(croppedMask,
-                                                 newB.size().toSize());
-        QImage fullMask(m_doc->width(), m_doc->height(), QImage::Format_Alpha8);
-        fullMask.fill(0);
-        QPainter pm(&fullMask);
-        pm.setCompositionMode(QPainter::CompositionMode_Source);
-        pm.drawImage(QPointF(newB.left(), newB.top()), scaledMask);
-        pm.end();
-        m_doc->setSelection(fullMask);
-    } else if (m_mode == Paste) {
-        // Paste-Buffer mitskaliert (falls vorhanden).
-        QImage pb = m_doc->pasteBuffer();
-        if (!pb.isNull()) {
-            QRect pbo = m_doc->pasteBounds();
-            QPointF a2(m_resizeOrigBounds.right()  - cur.x() < 0 ? pbo.right()  : pbo.left(),
-                       m_resizeOrigBounds.bottom() - cur.y() < 0 ? pbo.bottom() : pbo.top());
-            // Skalierung relativ zu Original-Bounds:
-            const qreal sx = newB.width()  / m_resizeOrigBounds.width();
-            const qreal sy = newB.height() / m_resizeOrigBounds.height();
-            QSize ns(qMax(1, int(pbo.width()  * sx)),
-                     qMax(1, int(pbo.height() * sy)));
-            QImage scaled = pb.scaled(ns, Qt::IgnoreAspectRatio,
-                                      Qt::SmoothTransformation);
-            // Neue Position: Anker + Skalierung des Original-Offsets.
-            const QPointF relOrig(pbo.topLeft() - m_resizeOrigBounds.topLeft());
-            const QPointF relNew(relOrig.x() * sx, relOrig.y() * sy);
-            const QPoint newPos = (newB.topLeft() + relNew).toPoint();
-            m_doc->setPasteBuffer(scaled, newPos);
-        }
+        p.setCompositionMode(QPainter::CompositionMode_SourceOver);
+        p.drawImage(newRect.topLeft(),
+                    scaleNearest(m_resizeOrigPixels.copy(origRect), newRect.size()));
     }
-    m_lastPos = docPos;
-    emit m_doc->changed();
+    // Auswahlmaske mit derselben Abbildung skalieren und uebernehmen.
+    QImage fullMask(m_doc->width(), m_doc->height(), QImage::Format_Alpha8);
+    fullMask.fill(0);
+    QPainter pm(&fullMask);
+    pm.setCompositionMode(QPainter::CompositionMode_Source);
+    pm.drawImage(newRect.topLeft(),
+                 scaleNearest(m_resizeOrigMask.copy(origRect), newRect.size()));
+    pm.end();
+    m_doc->setSelection(fullMask);
 }
 
 // =========================================================================
@@ -1252,10 +1257,11 @@ bool PipetteTool::mousePress(const QPointF& docPos, Qt::MouseButton button, Qt::
         return false;
     // Quelle: aktive Ebene oder Komposit (ebenenübergreifend).
     QImage src = m_crossLayer ? m_doc->composite() : lay->image;
-    QRgb pixel = src.pixel(p);
-    QColor col(pixel);
-    if (col.isValid())
-        m_colors->setActiveColor(col);
+    // pixelColor() rechnet das premultiplied Format zurück: halbtransparente
+    // Pixel liefern so ihre echte Farbe samt Deckkraft (vorher zu dunkel).
+    const QColor col = QColor::fromRgba(src.pixelColor(p).rgba());
+    if (col.alpha() == 0) return false;   // leerer Pixel hat keine Farbe
+    m_colors->setActiveColor(col);
     return true;
 }
 
@@ -1268,139 +1274,247 @@ FormTool::FormTool(Document* doc, ColorState* cs, History* hist)
 
 bool FormTool::mousePress(const QPointF& docPos, Qt::MouseButton button, Qt::KeyboardModifiers) {
     if (button != Qt::LeftButton && button != Qt::RightButton) return false;
-    if (m_doc->activeLayer() && m_doc->activeLayer()->locked) return false;  // Ebene gesperrt
+    Layer* lay = m_doc->activeLayer();
+    if (!lay || lay->locked) return false;   // Ebene gesperrt
     m_dragging = true;
     m_erasing = (button == Qt::RightButton);   // Rechtsklick = löschen
-    // Startpunkt auf ganze Pixel snapen → die Form springt von Anfang an
-    // im Pixelraster (wie das Endergebnis), keine fließende Bewegung.
-    m_start = m_end = QPointF(std::floor(docPos.x()), std::floor(docPos.y()));
+    m_layerIndex = m_doc->activeLayerIndex();
+    m_before = lay->image.copy();
+    m_dirtyRect = QRect();
+    m_start = m_end = pixelAt(docPos);
+    applyShape();
     return true;
 }
 
 void FormTool::mouseMove(const QPointF& docPos, Qt::KeyboardModifiers) {
     if (!m_dragging) return;
-    m_end = QPointF(std::floor(docPos.x()), std::floor(docPos.y()));
-    emit m_doc->changed();
+    const QPoint p = pixelAt(docPos);
+    if (p == m_end) return;
+    m_end = p;
+    applyShape();
 }
 
-void FormTool::mouseRelease(const QPointF&, Qt::MouseButton button) {
+void FormTool::mouseRelease(const QPointF& docPos, Qt::MouseButton button) {
     if (button != Qt::LeftButton && button != Qt::RightButton) return;
     if (!m_dragging) return;
-    m_dragging = false;
-    Layer* lay = m_doc->activeLayer();
-    if (!lay) return;
-    QImage before = lay->image.copy();
-    QRectF rect = QRectF(m_start, m_end).normalized();
-
-    QColor col = m_colors->activeColor();
-    QPainter painter(&lay->image);
-    // Bei Strichdicke 1 kein Antialiasing → nur komplette Pixel, harte Kanten.
-    painter.setRenderHint(QPainter::Antialiasing, m_strokeWidth != 1);
-    // Zeichnen auf die Auswahl begrenzen (falls eine besteht).
-    if (m_doc->hasSelection())
-        painter.setClipRegion(m_doc->selectionRegion());
-    if (m_erasing) {
-        painter.setCompositionMode(QPainter::CompositionMode_DestinationOut);
-        // Löschstärke aus Alpha (opacity skaliert das DestinationOut).
-        painter.setOpacity(col.alpha() / 255.0);
-        col = Qt::black;   // bei DestinationOut zählt nur der Alpha
-    }
-    // Gefüllt → nur Füllung, kein Rand (Dicke hat dann keinen Einfluss).
-    // Nicht gefüllt → nur Rand mit der eingestellten Dicke.
-    // Linie hat keine Fläche -> immer mit Stift (Dicke) zeichnen, auch wenn
-    // "Gefüllt" aktiv ist. (Früher: Gefüllt = kein Stift -> Linie unsichtbar.)
-    if (m_filled && m_mode != Line) {
-        painter.setPen(Qt::NoPen);
-        painter.setBrush(QBrush(col));
-    } else {
-        QPen pen(col, m_strokeWidth);
-        pen.setJoinStyle(Qt::MiterJoin);
-        pen.setCapStyle(Qt::SquareCap);   // Endpixel der Linie vollständig
-        painter.setPen(pen);
-        painter.setBrush(Qt::NoBrush);
-    }
-
-    // Anzeigename der Form-Aktion (vom Modus abhängig).
-    QString actionName;
-    const char* shapeWord = m_erasing ? "löschen" : "form";
-    switch (m_mode) {
-        case Rectangle: actionName = QString("Rechteck-%1").arg(shapeWord); break;
-        case Ellipse:   actionName = QString("Kreis-%1").arg(shapeWord); break;
-        case Triangle:  actionName = QString("Dreieck-%1").arg(shapeWord); break;
-        case Line:      actionName = QString("Linie-%1").arg(shapeWord); break;
-    }
-
-    drawShapeMirrored(painter, rect);
-    painter.end();
-    emit m_doc->changed();
-    QRect full(0, 0, m_doc->width(), m_doc->height());
-    m_history->push(new StrokeCommand(m_doc, m_doc->activeLayerIndex(),
-                                       full, before, lay->image.copy(full),
-                                       actionName));
+    // Die Loslass-Position ist der verbindliche Endpunkt.
+    mouseMove(docPos, Qt::NoModifier);
+    finish();
 }
 
-void FormTool::drawShape(QPainter& painter, const QRectF& rect) const {
-    switch (m_mode) {
-        case Rectangle: painter.drawRect(rect); break;
-        case Ellipse:   painter.drawEllipse(rect); break;
-        case Triangle: {
-            QPolygonF tri;
-            tri << QPointF(rect.left() + rect.width() / 2, rect.top())
-                << QPointF(rect.left(), rect.bottom())
-                << QPointF(rect.right(), rect.bottom());
-            painter.drawPolygon(tri);
-            break;
-        }
-        // Linie durch die Pixel-MITTEN von Start- und Endpixel.
-        case Line:      painter.drawLine(m_start + QPointF(0.5, 0.5),
-                                         m_end   + QPointF(0.5, 0.5)); break;
-    }
-}
-
-// Zeichnet die Form und – bei aktiver Spiegelung – ihre gespiegelten Kopien.
-void FormTool::drawShapeMirrored(QPainter& painter, const QRectF& rect) const {
-    drawShape(painter, rect);
-    auto& m = MirrorSettings::instance();
-    if (!m.any()) return;
-    const double ax2 = m.axisX(m_doc->width())  * 2.0;
-    const double ay2 = m.axisY(m_doc->height()) * 2.0;
-    for (const auto& v : m.variants()) {
-        painter.save();
-        painter.translate(v.first ? ax2 : 0.0, v.second ? ay2 : 0.0);
-        painter.scale(v.first ? -1.0 : 1.0, v.second ? -1.0 : 1.0);
-        drawShape(painter, rect);
-        painter.restore();
-    }
-}
-
-void FormTool::paintOverlay(QPainter& painter) const {
+// Schließt die Form ab: Verlaufsschritt mit genau dem geänderten Bereich.
+void FormTool::finish() {
     if (!m_dragging) return;
-    QRectF rect = QRectF(m_start, m_end).normalized();
+    m_dragging = false;
+    Layer* lay = m_doc->layer(m_layerIndex);
+    if (lay && !m_dirtyRect.isEmpty()) {
+        const QString word = m_erasing ? "löschen" : "form";
+        QString name;
+        switch (m_mode) {
+            case Rectangle: name = "Rechteck-" + word; break;
+            case Ellipse:   name = "Kreis-" + word;    break;
+            case Triangle:  name = "Dreieck-" + word;  break;
+            case Line:      name = "Linie-" + word;    break;
+        }
+        m_history->push(new StrokeCommand(m_doc, m_layerIndex, m_dirtyRect,
+                                          m_before.copy(m_dirtyRect),
+                                          lay->image.copy(m_dirtyRect), name));
+    }
+    m_before = QImage();
+    m_dirtyRect = QRect();
+}
 
-    // Bei Strichdicke 1 kein Antialiasing → Vorschau wie das fertige Pixelbild.
-    painter.setRenderHint(QPainter::Antialiasing, m_strokeWidth != 1);
+// Zeichnet die Form live in die Ebene: vorherige Fassung zurücksetzen, neue
+// Fassung zeichnen. Vorschau und Ergebnis sind dadurch IMMER identisch –
+// auch beim Löschen, mit Auswahl, Spiegelung und Ebenen darüber.
+void FormTool::applyShape() {
+    Layer* lay = m_doc->layer(m_layerIndex);
+    if (!lay) return;
+    QPainter p(&lay->image);
+    if (!m_dirtyRect.isEmpty()) {
+        p.setCompositionMode(QPainter::CompositionMode_Source);
+        p.drawImage(m_dirtyRect.topLeft(), m_before, m_dirtyRect);
+    }
+    QPoint pos;
+    const QImage img = renderShape(&pos);
+    m_dirtyRect = img.isNull() ? QRect() : QRect(pos, img.size());
+    if (!img.isNull()) {
+        // Beim Löschen zählt nur die Deckkraft (Alpha der Farbe = Löschstärke).
+        p.setCompositionMode(m_erasing ? QPainter::CompositionMode_DestinationOut
+                                       : QPainter::CompositionMode_SourceOver);
+        p.drawImage(pos, img);
+    }
+    p.end();
+    emit m_doc->changed();
+}
 
-    if (m_erasing) {
-        // Beim Löschen kann das Overlay kein echtes Pixel-Löschen zeigen –
-        // daher klassische gestrichelte Vorschau der Lösch-Form.
-        painter.setPen(QPen(QColor(255, 255, 255, 200), 2, Qt::DashLine));
-        painter.setBrush(Qt::NoBrush);
-    } else {
-        // Echte Formvorschau: sichtbar in Farbe, Strichdicke und Füllung,
-        // exakt wie sie beim Loslassen gezeichnet wird.
-        QColor col = m_colors->activeColor();
-        if (m_filled && m_mode != Line) {
-            painter.setPen(Qt::NoPen);
-            painter.setBrush(QBrush(col));
+// Bereich, den die Form (ohne Spiegelung) höchstens bedeckt.
+QRect FormTool::shapeBounds() const {
+    const QRect r = pixelRect(m_start, m_end);
+    if (m_mode != Line) return r;   // Rahmen liegt komplett INNEN
+    const int t = m_strokeWidth;
+    return t == 1 ? r : r.adjusted(-t, -t, t, t);
+}
+
+// Deckkraft-Maske der Form für den Ausschnitt "area" (Dokumentkoordinaten).
+// Die Außenkante liegt immer exakt auf Start- und Endpixel der Maus; die
+// Rahmendicke wächst nach innen.
+QImage FormTool::shapeMask(const QRect& area) const {
+    QImage argb(area.size(), QImage::Format_ARGB32_Premultiplied);
+    argb.fill(Qt::transparent);
+    const QRect r = pixelRect(m_start, m_end);
+    const int w = r.width(), h = r.height(), t = m_strokeWidth;
+
+    QPainter p(&argb);
+    p.translate(-area.topLeft());
+
+    if (m_mode == Rectangle) {
+        p.fillRect(r, Qt::black);
+        const QRect inner = r.adjusted(t, t, -t, -t);
+        if (!m_filled && w > 2 * t && h > 2 * t) {
+            p.setCompositionMode(QPainter::CompositionMode_Clear);
+            p.fillRect(inner, Qt::black);
+        }
+    } else if (m_mode == Line) {
+        if (t == 1) {
+            bresenham(m_start, m_end, [&](int x, int y) {
+                if (area.contains(x, y)) p.fillRect(x, y, 1, 1, Qt::black);
+            });
+        } else if (w == 1 || h == 1) {
+            // Waagerecht/senkrecht (oder nur ein Klick): exaktes Rechteck.
+            QRect bar = r;
+            if (h == 1) { bar.moveTop(r.top() - t / 2);   bar.setHeight(t); }
+            if (w == 1) { bar.moveLeft(r.left() - t / 2); bar.setWidth(t); }
+            p.fillRect(bar, Qt::black);
         } else {
-            QPen pen(col, m_strokeWidth);
-            pen.setJoinStyle(Qt::MiterJoin);
-            painter.setPen(pen);
-            painter.setBrush(Qt::NoBrush);
+            // Schräg: durch die Pixelmitten, Enden um einen halben Pixel
+            // verlängert, damit Start- und Endpixel ganz bedeckt sind.
+            const qreal even = (t % 2) ? 0.5 : 0.0;
+            const QPointF off = (w >= h) ? QPointF(0.5, even) : QPointF(even, 0.5);
+            QLineF line(m_start + off, m_end + off);
+            const QPointF ext = (line.p2() - line.p1()) * (0.5 / line.length());
+            p.setRenderHint(QPainter::Antialiasing, true);
+            p.setPen(QPen(Qt::black, t, Qt::SolidLine, Qt::FlatCap));
+            p.drawLine(QLineF(line.p1() - ext, line.p2() + ext));
+        }
+    } else if (t == 1) {
+        // Dicke 1: harte Kanten, nur ganze Pixel. Der Rahmen besteht aus allen
+        // Pixeln der Form, die oben/unten/links/rechts an "außen" grenzen.
+        auto left = [&](int y) {
+            if (y < 0 || y >= h) return w;   // außerhalb: leere Zeile
+            return m_mode == Ellipse ? ellipseLeft(w, h, y) : triangleLeft(w, h, y);
+        };
+        for (int dy = qMax(r.top(), area.top()); dy <= qMin(r.bottom(), area.bottom()); ++dy) {
+            const int y = dy - r.top();
+            const int l = left(y), e = w - 1 - l;
+            // Bereich, der auch in beiden Nachbarzeilen gefüllt ist = innen.
+            const int in = qMax(l + 1, qMax(left(y - 1), left(y + 1)));
+            const int out = w - 1 - in;
+            if (m_filled || in > out) {
+                p.fillRect(r.left() + l, dy, e - l + 1, 1, Qt::black);
+            } else {
+                p.fillRect(r.left() + l, dy, in - l, 1, Qt::black);
+                p.fillRect(r.left() + out + 1, dy, e - out, 1, Qt::black);
+            }
+        }
+    } else {
+        p.setRenderHint(QPainter::Antialiasing, true);
+        p.setPen(Qt::NoPen);
+        p.setBrush(Qt::black);
+        const QRectF rf(r);
+        if (m_mode == Ellipse) {
+            p.drawEllipse(rf);
+            if (!m_filled && w > 2 * t && h > 2 * t) {
+                p.setCompositionMode(QPainter::CompositionMode_DestinationOut);
+                p.drawEllipse(rf.adjusted(t, t, -t, -t));
+            }
+        } else {
+            const QPointF a(rf.center().x(), rf.top()), b(rf.bottomLeft()), c(rf.bottomRight());
+            p.drawPolygon(QPolygonF{a, b, c});
+            // Inneres Dreieck: alle Seiten um t nach innen versetzt. Das ist
+            // dasselbe Dreieck, um den Inkreis-Mittelpunkt verkleinert.
+            const qreal la = QLineF(b, c).length(), lb = QLineF(a, c).length(),
+                        lc = QLineF(a, b).length(), sum = la + lb + lc;
+            const qreal radius = rf.width() * rf.height() / sum;
+            if (!m_filled && radius > t) {
+                const QPointF m = (a * la + b * lb + c * lc) / sum;
+                const qreal k = 1.0 - t / radius;
+                p.setCompositionMode(QPainter::CompositionMode_DestinationOut);
+                p.drawPolygon(QPolygonF{m + (a - m) * k, m + (b - m) * k, m + (c - m) * k});
+            }
+        }
+    }
+    p.end();
+    return argb.convertToFormat(QImage::Format_Alpha8);
+}
+
+// Fertige Form in der aktiven Farbe: inkl. Spiegelkopien, auf Leinwand und
+// Auswahl beschnitten. pos = linke obere Ecke im Dokument.
+QImage FormTool::renderShape(QPoint* pos) const {
+    const int docW = m_doc->width(), docH = m_doc->height();
+    const QRect docRect(0, 0, docW, docH);
+    auto& mirror = MirrorSettings::instance();
+    const int ax2 = qRound(mirror.axisX(docW) * 2.0);
+    const int ay2 = qRound(mirror.axisY(docH) * 2.0);
+    QVector<QPair<bool, bool>> variants{{false, false}};
+    variants += mirror.variants();
+    auto flipped = [&](const QRect& q, const QPair<bool, bool>& v) {
+        QRect o = q;
+        if (v.first)  o.moveLeft(ax2 - 1 - q.right());
+        if (v.second) o.moveTop(ay2 - 1 - q.bottom());
+        return o;
+    };
+
+    // Nur den Teil berechnen, der (direkt oder gespiegelt) sichtbar ist.
+    QRect visible, target;
+    for (const auto& v : variants) visible |= flipped(docRect, v);
+    const QRect area = shapeBounds() & visible;
+    if (area.isEmpty()) return QImage();
+    for (const auto& v : variants) target |= flipped(area, v);
+    target &= docRect;
+    if (target.isEmpty()) return QImage();
+
+    // Ohne Spiegelung ist die Maske schon das Ergebnis (area == target).
+    const QImage mask = shapeMask(area);
+    QImage cover = mask;
+    if (variants.size() > 1) {
+        cover = QImage(target.size(), QImage::Format_Alpha8);
+        cover.fill(0);
+    }
+    for (const auto& v : variants) {
+        if (variants.size() == 1) break;
+        const QRect dst = flipped(area, v);
+        const QRect vis = dst & target;
+        for (int y = vis.top(); y <= vis.bottom(); ++y) {
+            const uchar* s = mask.constScanLine(v.second ? dst.bottom() - y : y - dst.top());
+            uchar* d = cover.scanLine(y - target.top());
+            for (int x = vis.left(); x <= vis.right(); ++x) {
+                const uchar a = s[v.first ? dst.right() - x : x - dst.left()];
+                uchar& o = d[x - target.left()];
+                if (a > o) o = a;
+            }
         }
     }
 
-    drawShapeMirrored(painter, rect);
+    // Farbe für jede der 256 Deckkraft-Stufen nur einmal berechnen.
+    const QColor col = m_colors->activeColor();
+    QRgb shade[256];
+    for (int a = 0; a < 256; ++a)
+        shade[a] = qPremultiply(qRgba(col.red(), col.green(), col.blue(),
+                                      a * col.alpha() / 255));
+
+    const bool hasSel = m_doc->hasSelection();
+    const QImage sel = hasSel ? m_doc->selectionMask() : QImage();
+    QImage out(target.size(), QImage::Format_ARGB32_Premultiplied);
+    for (int y = 0; y < out.height(); ++y) {
+        const uchar* c = cover.constScanLine(y);
+        const uchar* sl = hasSel ? sel.constScanLine(y + target.top()) + target.left() : nullptr;
+        QRgb* o = reinterpret_cast<QRgb*>(out.scanLine(y));
+        for (int x = 0; x < out.width(); ++x)
+            o[x] = (sl && !sl[x]) ? 0u : shade[c[x]];
+    }
+    *pos = target.topLeft();
+    return out;
 }
 
 // =========================================================================
@@ -1412,11 +1526,12 @@ TextTool::TextTool(Document* doc, ColorState* cs, History* hist)
 
 bool TextTool::mousePress(const QPointF& docPos, Qt::MouseButton button, Qt::KeyboardModifiers) {
     if (button != Qt::LeftButton) return false;
-    if (m_doc->activeLayer() && m_doc->activeLayer()->locked) return false;  // Ebene gesperrt
     // Bereits laufende Eingabe abschließen, dann neue beginnen.
-    if (m_editing) commit();
+    finish();
+    Layer* lay = m_doc->activeLayer();
+    if (!lay || lay->locked) return false;  // Ebene gesperrt
     m_editing = true;
-    m_pos = docPos;
+    m_pos = pixelAt(docPos);
     m_text.clear();
     emit m_doc->changed();
     return true;
@@ -1424,75 +1539,103 @@ bool TextTool::mousePress(const QPointF& docPos, Qt::MouseButton button, Qt::Key
 
 void TextTool::keyPress(QKeyEvent* e) {
     if (!m_editing) return;
+    e->accept();
     if (e->key() == Qt::Key_Escape) {
         m_editing = false; m_text.clear();
-        emit m_doc->changed();
+    } else if (e->key() == Qt::Key_Return || e->key() == Qt::Key_Enter) {
+        finish();
         return;
+    } else if (e->key() == Qt::Key_Backspace) {
+        // Zeichen aus zwei Einheiten (z. B. Emoji) ganz entfernen.
+        const bool pair = m_text.size() > 1 && m_text.back().isLowSurrogate();
+        m_text.chop(pair ? 2 : 1);
+    } else {
+        // Druckbare Zeichen übernehmen.
+        const QString t = e->text();
+        if (t.isEmpty() || !(t.at(0).isPrint() || t.at(0).isSurrogate())) return;
+        m_text += t;
     }
-    if (e->key() == Qt::Key_Return || e->key() == Qt::Key_Enter) {
-        commit();
-        return;
-    }
-    if (e->key() == Qt::Key_Backspace) {
-        if (!m_text.isEmpty()) m_text.chop(1);
-        emit m_doc->changed();
-        return;
-    }
-    // Druckbare Zeichen übernehmen.
-    if (!e->text().isEmpty()) {
-        QChar ch = e->text().at(0);
-        if (ch.isPrint()) {
-            m_text += e->text();
-            emit m_doc->changed();
-        }
-    }
+    emit m_doc->changed();
 }
 
-void TextTool::commit() {
-    if (!m_editing) return;
-    m_editing = false;
-    if (m_text.isEmpty()) { emit m_doc->changed(); return; }
-    Layer* lay = m_doc->activeLayer();
-    if (!lay) return;
-    QImage before = lay->image.copy();
+// Größe ändern: ein gerade getippter Text wird sofort neu dargestellt.
+void TextTool::setFontSize(int s) {
+    s = qBound(6, s, 400);
+    if (s == m_fontSize) return;
+    m_fontSize = s;
+    if (m_editing) emit m_doc->changed();
+}
+
+// Text als Bild in Dokumentauflösung. Vorschau und Ergebnis benutzen beide
+// genau dieses Bild und sind daher Pixel für Pixel gleich. Der Klickpunkt ist
+// die linke obere Ecke der Zeile. caret = Position der Schreibmarke.
+QImage TextTool::renderText(QPoint* pos, QRect* caret) const {
+    QImage out(1, 1, QImage::Format_ARGB32_Premultiplied);
     QFont font;
     font.setPointSize(m_fontSize);
-    QFontMetrics fm(font);
-    QPainter painter(&lay->image);
-    painter.setRenderHint(QPainter::Antialiasing, true);
-    painter.setFont(font);
-    painter.setPen(m_colors->activeColor());
-    if (m_doc->hasSelection())
-        painter.setClipRegion(m_doc->selectionRegion());
-    painter.drawText(m_pos, m_text);
-    painter.end();
-    QRect b = fm.boundingRect(m_text);
-    QRect dirty = b.translated(m_pos.toPoint()).adjusted(-2, -2, 2, 2);
-    dirty = dirty.intersected(QRect(0, 0, m_doc->width(), m_doc->height()));
-    QRect full(0, 0, m_doc->width(), m_doc->height());
-    m_history->push(new StrokeCommand(m_doc, m_doc->activeLayerIndex(),
-                                       full, before, lay->image.copy(full),
-                                       "Text"));
+    const QFontMetrics fm(font, &out);
+    const QPoint base = m_pos + QPoint(0, fm.ascent());   // Grundlinie
+    const int advance = fm.horizontalAdvance(m_text);
+    if (caret) *caret = QRect(m_pos.x() + advance, m_pos.y(), 1, fm.height());
+
+    QRect area = fm.boundingRect(m_text) | QRect(0, -fm.ascent(), advance, fm.height());
+    area = area.translated(base).adjusted(-2, -2, 2, 2)
+         & QRect(0, 0, m_doc->width(), m_doc->height());
+    if (m_text.trimmed().isEmpty() || area.isEmpty()) return QImage();
+
+    out = QImage(area.size(), QImage::Format_ARGB32_Premultiplied);
+    out.fill(Qt::transparent);
+    QPainter p(&out);
+    p.setRenderHint(QPainter::Antialiasing, true);
+    p.translate(-area.topLeft());
+    if (m_doc->hasSelection()) p.setClipRegion(m_doc->selectionRegion());
+    p.setFont(font);
+    p.setPen(m_colors->activeColor());
+    p.drawText(base, m_text);
+    p.end();
+    *pos = area.topLeft();
+    return out;
+}
+
+// Übernimmt den Text auf die aktive Ebene (Enter, neuer Klick, Werkzeug- oder
+// Dateiwechsel, Speichern).
+void TextTool::finish() {
+    if (!m_editing) return;
+    m_editing = false;
+    QPoint pos;
+    const QImage img = renderText(&pos);
     m_text.clear();
+    Layer* lay = m_doc->activeLayer();
+    if (lay && !lay->locked && !img.isNull()) {
+        const QRect r(pos, img.size());
+        const QImage before = lay->image.copy(r);
+        QPainter p(&lay->image);
+        p.drawImage(pos, img);
+        p.end();
+        m_history->push(new StrokeCommand(m_doc, m_doc->activeLayerIndex(), r,
+                                          before, lay->image.copy(r), "Text"));
+    }
     emit m_doc->changed();
 }
 
 void TextTool::paintOverlay(QPainter& painter) const {
-    if (!m_editing || m_text.isEmpty()) {
-        // Cursor-Balken an der Startposition zeigen.
-        if (m_editing) {
-            painter.setPen(QPen(QColor(255, 255, 255, 200), 1));
-            painter.drawLine(m_pos, m_pos + QPointF(0, m_fontSize));
-        }
-        return;
+    if (!m_editing) return;
+    QPoint pos;
+    QRect caret;
+    const QImage img = renderText(&pos, &caret);
+    if (!img.isNull()) {
+        // Ganze Dokumentpixel zeigen, so wie der Text gleich im Bild steht.
+        painter.setRenderHint(QPainter::SmoothPixmapTransform, false);
+        painter.drawImage(QRectF(QRect(pos, img.size())), img);
     }
-    QFont font;
-    font.setPointSize(m_fontSize);
-    painter.setFont(font);
-    painter.setPen(QPen(QColor(255, 255, 255, 220), 2));
-    painter.drawText(m_pos, m_text);
-    painter.setPen(QPen(QColor(0, 0, 0, 220), 1));
-    painter.drawText(m_pos, m_text);
+    // Schreibmarke: weiß mit schwarzem Kern, bei jedem Zoom gleich dünn.
+    const QLineF bar(caret.x(), caret.y(), caret.x(), caret.y() + caret.height());
+    for (const auto& c : {qMakePair(QColor(Qt::white), 3), qMakePair(QColor(Qt::black), 1)}) {
+        QPen pen(c.first, c.second);
+        pen.setCosmetic(true);
+        painter.setPen(pen);
+        painter.drawLine(bar);
+    }
 }
 
 // =========================================================================
@@ -1516,9 +1659,11 @@ ToolManager::ToolManager(Document* doc, ColorState* cs, History* hist, QObject* 
 }
 
 void ToolManager::setActiveTool(ITool* tool) {
-    if (tool && m_active != tool) {
-        m_active = tool;
-    }
+    if (!tool || m_active == tool) return;
+    // Angefangenes zuerst abschließen: getippter Text bleibt erhalten, und ein
+    // Strich läuft nach dem Wechsel nicht ohne gedrückte Maustaste weiter.
+    finishActive();
+    m_active = tool;
 }
 
 // Multi-Document: alle Tools auf neues Document/History umschwenken.

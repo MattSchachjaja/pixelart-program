@@ -35,14 +35,16 @@ public:
     void setHistory(History* h) override { m_history = h; }
 
     // Pixel-Perfekt: verhindert Doppelpixel und L-Formen beim Zeichnen.
+    void finish() override { mouseRelease(QPointF(), Qt::LeftButton); }
+
     void setPixelPerfect(bool p) { m_pixelPerfect = p; }
     bool pixelPerfect() const { return m_pixelPerfect; }
 private:
-    void plot(int x, int y);          // Pixel setzen (inkl. gespiegelter Kopien)
-    void plotOne(int x, int y);       // einzelnen Pixel setzen (mit Auswahl- & Besuchs-Test)
+    bool plot(int x, int y);          // Pixel setzen (inkl. gespiegelter Kopien)
+    bool plotOne(int x, int y);       // einzelnen Pixel setzen (mit Auswahl- & Besuchs-Test)
     void restore(int x, int y);       // Pixel aus Vor-Zustand zurückholen (inkl. Spiegelung)
     void restoreOne(int x, int y);
-    void line(int x0, int y0, int x1, int y1);  // Bresenham
+    void step(int x, int y);          // einen Pixel weiter (inkl. Eckenentfernung)
     void growDirty(const QRect& r);
 
     Document*   m_doc;
@@ -52,6 +54,7 @@ private:
     bool        m_drawing = false;
     bool        m_erasing = false;
     QPoint      m_lastPx, m_prevPx;   // letzte beiden Pixel (für Eckenerkennung)
+    bool        m_lastFresh = false;  // m_lastPx kam erst mit dem letzten Schritt dazu
     QRect       m_dirtyRect;
     QImage      m_beforeFull;
     QImage      m_selMask;
@@ -75,6 +78,8 @@ public:
     void setDocument(Document* d) override { m_doc = d; }
     void setHistory(History* h) override { m_history = h; }
 
+    void finish() override { mouseRelease(m_last, Qt::LeftButton); }
+
     void setSize(int size) { m_size = qBound(1, size, 200); }
     int  size() const { return m_size; }
     void setSoftness(int soft) { m_softness = qBound(0, soft, 100); }
@@ -84,6 +89,8 @@ public:
     bool dither() const { return m_dither; }
 
 private:
+    // Harte Scheibe ohne Verlauf. Bei Größe 1 ist kein Verlauf möglich.
+    bool isHard() const { return m_softness <= 0 || m_size <= 1; }
     void paintDot(const QPointF& p, bool erase);
     void stampDab(const QPointF& p, bool erase);       // inkl. gespiegelter Stempel
     void stampDabOne(const QPointF& p, bool erase);    // Max-Maske (nie stapelnd)
@@ -116,6 +123,7 @@ public:
     void mouseMove(const QPointF& docPos, Qt::KeyboardModifiers mods) override;
     void mouseRelease(const QPointF& docPos, Qt::MouseButton button) override;
     void paintOverlay(QPainter& painter) const override;
+    void finish() override;
 
     void setDocument(Document* d) override { m_doc = d; }
 
@@ -172,6 +180,7 @@ public:
     void mouseRelease(const QPointF& docPos, Qt::MouseButton button) override;
     void paintOverlay(QPainter& painter) const override;
     void keyPress(QKeyEvent* e) override;            // Enter = übernehmen, Esc = verwerfen
+    void finish() override;
 
     void setDocument(Document* d) override { m_doc = d; }
     void setHistory(History* h) override { m_history = h; }
@@ -191,11 +200,12 @@ private:
     // Verschieber nehmen, ziehen -> Pixel bewegen sich).
     MoveMode  m_mode = Pixels;
     bool      m_dragging = false;
-    QPointF   m_lastPos;
-    QPointF   m_pressPos;          // Press-Position für das Gesamt-Delta (Pixel-Modus)
+    QPointF   m_pressPos;          // Press-Position für das Gesamt-Delta
+    QPoint    m_delta;             // aktuelles Gesamt-Delta in ganzen Pixeln
+    QPoint    m_pasteStart;        // Paste-Offset beim Press
     QImage    m_beforeImage;       // Ebenen-Zustand vor dem Verschieben (Pixel-Modus)
     QImage    m_capturedPixels;    // erfasste Auswahl-Pixel (document-groß, maskiert)
-    QImage    m_origMask;          // Auswahlmaske beim Press (Pixel-Modus)
+    QImage    m_origMask;          // Auswahlmaske beim Press
 
     // --- Resize über Eck-Knoten ---
     DragKind  m_dragKind = DragKind::None;
@@ -205,6 +215,10 @@ private:
     QImage    m_resizeOrigPixels;          // full-doc ARGB, nur Auswahl-Pixel
     QImage    m_resizeOrigMask;            // full-doc Alpha8
     QImage    m_resizeBeforeImage;         // Ebenen-Zustand beim Press
+    QImage    m_resizeOrigPaste;           // unskalierter Paste-Buffer beim Press
+    QRect     m_resizeRect;                // aktuelle Zielgröße
+
+    QImage    shiftedMask(const QPoint& d) const;
 
     QRectF    selectionBoundsF() const;    // selectionBounds als QRectF (ggf. Paste)
     DragKind  hitTestHandle(const QPointF& docPos) const;
@@ -243,7 +257,7 @@ public:
                     Qt::KeyboardModifiers mods) override;
     void mouseMove(const QPointF& docPos, Qt::KeyboardModifiers mods) override;
     void mouseRelease(const QPointF& docPos, Qt::MouseButton button) override;
-    void paintOverlay(QPainter& painter) const override;
+    void finish() override;
 
     void setDocument(Document* d) override { m_doc = d; }
     void setHistory(History* h) override { m_history = h; }
@@ -260,13 +274,18 @@ private:
     History*    m_history;
     bool        m_dragging = false;
     bool        m_erasing = false;   // Rechtsklick = löschen
-    QPointF     m_start, m_end;
+    QPoint      m_start, m_end;      // Start- und Endpixel (beide gehören zur Form)
+    int         m_layerIndex = -1;
+    QImage      m_before;            // Ebene vor dem Aufziehen
+    QRect       m_dirtyRect;         // aktuell von der Form veränderter Bereich
     ShapeMode   m_mode = Rectangle;
     bool        m_filled = true;
     int         m_strokeWidth = 2;
 
-    void drawShape(QPainter& painter, const QRectF& rect) const;
-    void drawShapeMirrored(QPainter& painter, const QRectF& rect) const;
+    void   applyShape();                          // Form live in die Ebene zeichnen
+    QRect  shapeBounds() const;
+    QImage shapeMask(const QRect& area) const;    // Alpha8, ohne Spiegelung
+    QImage renderShape(QPoint* pos) const;        // farbig, gespiegelt, beschnitten
 };
 
 // ---------- Füllen ----------
@@ -314,16 +333,18 @@ public:
     void setDocument(Document* d) override { m_doc = d; }
     void setHistory(History* h) override { m_history = h; }
 
-    void setFontSize(int s) { m_fontSize = qBound(6, s, 400); }
+    void finish() override;                        // Text übernehmen
+
+    void setFontSize(int s);                       // wirkt sofort auf laufenden Text
     int  fontSize() const { return m_fontSize; }
     bool isEditing() const { return m_editing; }   // läuft gerade eine Texteingabe?
 private:
-    void commit();
+    QImage renderText(QPoint* pos, QRect* caret = nullptr) const;
     Document*   m_doc;
     ColorState* m_colors;
     History*    m_history;
     bool        m_editing = false;
-    QPointF     m_pos;
+    QPoint      m_pos;                             // linke obere Ecke der Zeile
     QString     m_text;
     int         m_fontSize = 32;
 };
@@ -336,6 +357,8 @@ public:
 
     ITool* active() const { return m_active; }
     void setActiveTool(ITool* tool);
+    // Laufende Aktion des aktiven Werkzeugs abschließen (siehe ITool::finish).
+    void finishActive() { if (m_active) m_active->finish(); }
 
     // Multi-Document: alle Tools auf neues Document/History umschwenken.
     void setDocument(Document* doc);

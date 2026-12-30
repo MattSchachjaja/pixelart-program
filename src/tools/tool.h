@@ -22,6 +22,10 @@ public:
     virtual void paintOverlay(QPainter&) const {}
     virtual void keyPress(QKeyEvent*) {}   // für z.B. Text-Eingabe
 
+    // Laufende Aktion sauber abschließen (Strich beenden, Text übernehmen).
+    // Wird vor Werkzeug-/Dateiwechsel, Speichern und Rückgängig aufgerufen.
+    virtual void finish() {}
+
     // Multi-Document: tauscht das Document/History, auf dem das Tool arbeitet.
     // Default tut nichts; Tools mit Member-Pointern überschreiben dies.
     virtual void setDocument(Document*) {}
